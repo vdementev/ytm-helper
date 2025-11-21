@@ -13,7 +13,7 @@
         - или вызвать вручную YTMHelper.markActive("reason").
 
   3. Считает реальное «видимое» время пользователя на странице:
-     → в dataLayer раз в секунду публикуется { time_on_page: N }.
+     → в dataLayer раз в секунду публикуется { event: "time_on_page", time_on_page: N }.
      → учитывается только время при visibility=visible и focus=true.
      → при отсутствии DOM время считается непрерывно.
 
@@ -24,13 +24,17 @@
      - YTMHelper.getTime() — получить текущее значение таймера (секунды).
      - YTMHelper.isPreview() — проверить состояние preview.
 
+  5. Отслеживает глубину просмотра страницы:
+     → при завершении прокрутки пушит событие { event: "scroll_depth", scroll_percent: N } (целое число процентов 0–100).
+
   По умолчанию в браузере скрипт запускается автоматически.
 
   === Использование ===
   - Вставьте этот код в YTM как пользовательский HTML-тег.
   - Настраивайте триггеры в YTM по событиям:
       → "userActive" для отложенной загрузки тегов,
-      → "time_on_page" для аналитики.
+      → "time_on_page" для аналитики времени на странице,
+      → "scroll_depth" для аналитики глубины просмотра.
   - Для ручного контроля в JS используйте глобальный объект YTMHelper.
 
 */
@@ -149,10 +153,14 @@
     var activeSince = null;
     var intervalId = null;
 
+    // --- Состояние для трекинга скролла ---
+    var scrollTimeoutId = null;
+    var lastScrollPercent = null;
+
     // --- Метрика времени ---
     function publishTime() {
         var secs = getTime();
-        pushDL({ time_on_page: secs });
+        pushDL({ event: "time_on_page", time_on_page: secs });
         log("time_on_page=" + secs + "s");
     }
     function startTick() {
@@ -215,6 +223,61 @@
         try { if (doc && typeof doc.hasFocus === "function" && doc.hasFocus()) onActive("hasFocus"); } catch (e) { }
     }
 
+    // --- Отслеживание прокрутки страницы ---
+    function getScrollPercent() {
+        if (!hasWindow || !hasDocument || !doc.documentElement) return null;
+
+        var docEl = doc.documentElement;
+        var body = doc.body || {};
+
+        var scrollTop = win.pageYOffset || docEl.scrollTop || body.scrollTop || 0;
+        var viewportHeight = win.innerHeight || docEl.clientHeight || body.clientHeight || 0;
+
+        var scrollHeight = Math.max(
+            docEl.scrollHeight || 0,
+            body.scrollHeight || 0,
+            docEl.offsetHeight || 0,
+            body.offsetHeight || 0,
+            docEl.clientHeight || 0,
+            body.clientHeight || 0
+        );
+
+        if (!scrollHeight) return null;
+
+        var viewed = scrollTop + viewportHeight;
+        var percent = (viewed / scrollHeight) * 100;
+
+        if (percent < 0) percent = 0;
+        if (percent > 100) percent = 100;
+
+        return Math.round(percent);
+    }
+
+    function onScrollEnd() {
+        scrollTimeoutId = null;
+
+        var p = getScrollPercent();
+        if (p === null || !isFinite(p)) return;
+
+        if (lastScrollPercent === p) return;
+        lastScrollPercent = p;
+
+        pushDL({ event: "scroll_depth", scroll_percent: p });
+        log("scroll_depth=" + p + "%");
+    }
+
+    function handleScrollEvent() {
+        if (scrollTimeoutId) {
+            clearTimeout(scrollTimeoutId);
+        }
+        scrollTimeoutId = setTimeout(onScrollEnd, 200); // «окончание скролла» по таймауту
+    }
+
+    function wireScrollTracking() {
+        if (!hasWindow || !hasDocument) return;
+        addListener(win, "scroll", handleScrollEvent, true, false);
+    }
+
     // --- Навешивание слушателей видимости ---
     function wireVisibility() {
         function update() { if (isVisibleAndFocused()) startVisibleSession(); else stopVisibleSession(); }
@@ -235,7 +298,7 @@
         previewEnabled = detectPreview(config);
         pushDL({ ytm_preview: previewEnabled });
         if (previewEnabled) log("Debug mode is ON");
-        pushDL({ time_on_page: 0 });
+        pushDL({ event: "time_on_page", time_on_page: 0 });
         wireActivityListeners();
         if (!hasWindow && !hasDocument) {
             var ms = (config.hasOwnProperty("autoFireMs") && isFinite(config.autoFireMs)) ? Math.max(0, config.autoFireMs) : 0;
@@ -243,6 +306,7 @@
             startVisibleSession();
         } else {
             wireVisibility();
+            wireScrollTracking();
         }
         return api;
     }
@@ -271,4 +335,8 @@
 });
 
 // Авто-старт в браузере / YTM
-try { if (typeof YTMHelper !== "undefined" && YTMHelper && typeof YTMHelper.start === "function") { YTMHelper.start(); } } catch (e) { }
+try {
+    if (typeof YTMHelper !== "undefined" && YTMHelper && typeof YTMHelper.start === "function") {
+        YTMHelper.start();
+    }
+} catch (e) { }
